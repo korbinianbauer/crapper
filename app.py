@@ -49,6 +49,11 @@ if not _ADMIN_PASSWORD:
 
 db.init_db()
 
+# 'primary' (VPS: polls, keeps only small images) or 'mirror' (NAS: read-only copy of the primary's
+# DB and full-size files, pulled daily — no poller, no writes from the UI).
+ROLE = os.environ.get('CRAPPER_ROLE', 'primary')
+MIRROR = ROLE == 'mirror'
+
 
 # ── file logging ──────────────────────────────────────────────────────────────
 
@@ -77,7 +82,18 @@ def _ensure_poll_running():
     logger.info('Started poll.py process')
 
 
-_ensure_poll_running()
+if not MIRROR:
+    _ensure_poll_running()
+
+
+@app.before_request
+def _mirror_read_only():
+    if MIRROR and request.method == 'POST' and request.endpoint not in ('login', 'logout'):
+        return Response('Read-only mirror: changes are made on the primary instance.', 403,
+                        mimetype='text/plain')
+
+
+app.jinja_env.globals['mirror'] = MIRROR
 
 
 # ── CSRF ──────────────────────────────────────────────────────────────────────
@@ -310,14 +326,19 @@ _STEMS_CACHE: dict = {'mtime': None, 'stems': {}}
 
 
 def _archive_stems() -> dict[str, str]:
-    """sha1 stem → file name of everything in archive/images (re-read when the directory changes)."""
-    try:
-        m = os.stat(archive.IMG_DIR).st_mtime_ns
-    except OSError:
-        return {}
-    if _STEMS_CACHE['mtime'] != m:
-        _STEMS_CACHE['stems'] = {os.path.splitext(f)[0]: f for f in os.listdir(archive.IMG_DIR)}
-        _STEMS_CACHE['mtime'] = m
+    """sha1 stem → file name of every archived picture, large or small file only (re-read when
+    one of the directories changes)."""
+    def listing(d):
+        try:
+            return os.stat(d).st_mtime_ns, os.listdir(d)
+        except OSError:
+            return None, []
+    (m1, large), (m2, small) = listing(archive.IMG_DIR), listing(archive.SMALL_DIR)
+    if _STEMS_CACHE['mtime'] != (m1, m2):
+        stems = {os.path.splitext(f[:-5])[0]: f[:-5] for f in small if f.endswith('.webp')}
+        stems.update((os.path.splitext(f)[0], f) for f in large)
+        _STEMS_CACHE['stems'] = stems
+        _STEMS_CACHE['mtime'] = (m1, m2)
     return _STEMS_CACHE['stems']
 
 
@@ -473,13 +494,24 @@ def archive_thumb(name):
     """Card thumbnail (256 px) of an archived image; falls back to the original if none can be made."""
     path = archive.thumbnail(name)
     if path is None:
-        return send_from_directory(archive.IMG_DIR, name, max_age=86400)
+        return _send_image(name, max_age=86400)
     return send_from_directory(archive.THUMB_DIR, os.path.basename(path), max_age=86400 * 30)
+
+
+def _send_image(name, max_age):
+    """An archived picture: the large file, or the small variant once the large one is offloaded."""
+    path = archive.image_path(name)
+    if path is None:
+        abort(404)
+    resp = send_from_directory(os.path.dirname(path), os.path.basename(path), max_age=max_age)
+    if path.endswith('.webp'):
+        resp.headers['Content-Type'] = 'image/webp'
+    return resp
 
 
 @app.route('/archive/img/<path:name>')
 def archive_image(name):
-    return send_from_directory(archive.IMG_DIR, name, max_age=86400 * 30)
+    return _send_image(name, max_age=86400 * 30)
 
 
 @app.route('/archive/asset/<h>')
@@ -559,9 +591,9 @@ def listing_export(listing_id):
         for n, (full, variants) in enumerate(photos.items(), 1):
             name = next(filter(None, (archive.local_name(u) for u in [full, *variants])), None) \
                 or archive.download_image(full)
-            path = os.path.join(archive.IMG_DIR, name) if name else None
-            if path and os.path.exists(path):
-                arc = 'images/%02d%s' % (n, os.path.splitext(name)[1])
+            path = archive.image_path(name)
+            if path:
+                arc = 'images/%02d%s' % (n, os.path.splitext(path)[1])
                 z.write(path, arc)
                 files.append(arc)
         data = {
@@ -773,11 +805,15 @@ def listing_version_page(listing_id, version):
     mapping = db.get_version_assets(listing_id, version)
     root = '//' + request.host + '/'    # scheme-relative: behind a proxy host_url may say http
 
-    def local(u):    # archived copy of this asset (as of this version), else the old image archive
+    src = sources.get(listing['source'])
+
+    def local(u):    # archived copy of this asset (as of this version), else the ad photo from the image archive
+        if u in mapping and pagearchive.has_asset(mapping[u]):
+            return root + 'archive/asset/' + mapping[u]
+        if name := archive.picture_name(src, u):
+            return root + 'archive/img/' + name
         if u in mapping:
             return root + 'archive/asset/' + mapping[u]
-        if name := archive.local_name(u):
-            return root + 'archive/img/' + name
         return None
     pagearchive.walk_page(soup, listing['url'], local)
     for t in soup.find_all(['script', 'iframe', 'object', 'embed']):

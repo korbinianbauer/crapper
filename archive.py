@@ -1,4 +1,10 @@
-"""Local archive of listing images (ad images vanish when the ad is removed)."""
+"""Local archive of listing images (ad images vanish when the ad is removed).
+
+Every picture has a *large* file (archive/images/<name>, ≤ MAX_EDGE) and a *small* one
+(archive/images-400/<name>.webp, ≤ SMALL_EDGE). The primary instance keeps only the small files for
+good: the large ones are pulled to the NAS mirror and then deleted here (`offload.py`). Everything
+that reads an image therefore goes through `image_path` (large if present, else small), and a
+picture counts as archived if either file exists (`local_name`, `has_image`)."""
 import hashlib
 import io
 import logging
@@ -16,11 +22,14 @@ except ImportError:                     # without Pillow images are stored uncha
 
 logger = logging.getLogger(__name__)
 
-IMG_DIR = os.path.join(os.path.dirname(__file__), 'archive', 'images')
+IMG_DIR = os.path.join(db.DATA_DIR, 'archive', 'images')
 JPEG_QUALITY = 85
 THUMB_W, THUMB_H = 384, 288     # px; card thumbnails are cropped to the card's 4:3 box (`.gallery` in index.html)
-THUMB_DIR = os.path.join(os.path.dirname(__file__), 'archive', f'thumbs-{THUMB_W}x{THUMB_H}')
+THUMB_DIR = os.path.join(db.DATA_DIR, 'archive', f'thumbs-{THUMB_W}x{THUMB_H}')
 MAX_EDGE = 2000                 # px; larger photos are scaled down (aspect ratio kept)
+SMALL_EDGE = 400                # px; the small variant every picture keeps on the primary instance
+SMALL_QUALITY = 75              # WebP quality of the small variant
+SMALL_DIR = os.path.join(db.DATA_DIR, 'archive', f'images-{SMALL_EDGE}')
 _TYPES = {'image/jpeg': '.jpg', 'image/png': '.png', 'image/webp': '.webp', 'image/gif': '.gif'}
 
 
@@ -88,9 +97,8 @@ def download_image(url: str, store_as: str | None = None) -> str | None:
     saved as the "large" file of a picture whose large variant is not available). None on failure."""
     key = hashlib.sha1((store_as or url).encode()).hexdigest()
     os.makedirs(IMG_DIR, exist_ok=True)
-    for ext in _TYPES.values():
-        if os.path.exists(os.path.join(IMG_DIR, key + ext)):
-            return key + ext
+    if name := _existing(key):
+        return name
     try:
         r = requests.get(url, timeout=20, headers={'User-Agent': 'Mozilla/5.0'})
         ctype = r.headers.get('content-type', '').split(';')[0].strip()
@@ -104,16 +112,70 @@ def download_image(url: str, store_as: str | None = None) -> str | None:
     with open(os.path.join(IMG_DIR, name), 'wb') as f:
         f.write(data)
     db.mark_image_checked(name)                 # already processed, never re-encode it again
+    make_small(name)
     return name
+
+
+def _existing(key: str) -> str | None:
+    """Name of the archived picture with this key — large file or (offloaded) small one only."""
+    for ext in _TYPES.values():
+        name = key + ext
+        if os.path.exists(os.path.join(IMG_DIR, name)) or os.path.exists(small_path(name)):
+            return name
+    return None
 
 
 def local_name(url: str) -> str | None:
     """File name of an already archived copy of *url*, if any (no download)."""
-    key = hashlib.sha1(url.encode()).hexdigest()
-    for ext in _TYPES.values():
-        if os.path.exists(os.path.join(IMG_DIR, key + ext)):
-            return key + ext
+    return _existing(hashlib.sha1(url.encode()).hexdigest())
+
+
+def _safe(name: str | None) -> bool:
+    return bool(name) and '/' not in name and not name.startswith('.')
+
+
+def small_path(name: str) -> str:
+    return os.path.join(SMALL_DIR, name + '.webp')
+
+
+def image_path(name: str | None) -> str | None:
+    """Best file on disk for archived picture *name*: the large one, else its small variant."""
+    if not _safe(name):
+        return None
+    for p in (os.path.join(IMG_DIR, name), small_path(name)):
+        if os.path.exists(p):
+            return p
     return None
+
+
+def has_image(name: str | None) -> bool:
+    return image_path(name) is not None
+
+
+def make_small(name: str) -> str | None:
+    """Create the small variant (WebP, longest edge ≤ SMALL_EDGE, transparency kept) of large file
+    *name* if it is missing. Returns its path, or None if it cannot be made."""
+    if Image is None or not _safe(name):
+        return None
+    out = small_path(name)
+    if os.path.exists(out):
+        return out
+    tmp = f'{out}.{os.getpid()}.{threading.get_ident()}.tmp'
+    try:
+        with Image.open(os.path.join(IMG_DIR, name)) as src:
+            im = ImageOps.exif_transpose(src)
+            im = im.convert('RGBA' if _has_transparency(im) else 'RGB')
+            im.thumbnail((SMALL_EDGE, SMALL_EDGE), Image.LANCZOS)
+            os.makedirs(SMALL_DIR, exist_ok=True)
+            im.save(tmp, 'WEBP', quality=SMALL_QUALITY, method=6)
+        os.replace(tmp, out)
+        return out
+    except FileNotFoundError:
+        return None
+    except Exception as e:
+        _remove(tmp)                    # e.g. disk full: no half-written file left behind
+        logger.warning('Small variant failed for %s: %s', name, e)
+        return None
 
 
 _EXT_TYPES = {v: k for k, v in _TYPES.items()}
@@ -163,6 +225,9 @@ def recompress(name: str) -> str:
             os.remove(path)
         except OSError:
             pass
+        _remove(small_path(name))
+    _remove(small_path(new_name))           # re-made from the new file
+    make_small(new_name)
     logger.info('Image %s: %d → %d bytes', new_name, len(data), len(new_data))
     return new_name
 
@@ -171,13 +236,15 @@ def thumbnail(name: str) -> str | None:
     """Path of the card thumbnail (JPEG, centre-cropped to the card's 4:3 box, at most THUMB_W x THUMB_H) of archived image *name*, created on first
     use from the archived file and cached in archive/thumbs-<w>x<h>/<stem>.jpg (the stem survives a PNG→JPG
     conversion of the original). Transparency is flattened onto white. None if it cannot be made."""
-    if Image is None or not name or '/' in name or name.startswith('.'):
+    if Image is None or not _safe(name):
         return None
     out = os.path.join(THUMB_DIR, os.path.splitext(name)[0] + '.jpg')
     if os.path.exists(out):
         return out
+    if not (src := image_path(name)):
+        return None
     try:
-        im = ImageOps.exif_transpose(Image.open(os.path.join(IMG_DIR, name)))
+        im = ImageOps.exif_transpose(Image.open(src))
         if _has_transparency(im):
             im = im.convert('RGBA')
             bg = Image.new('RGB', im.size, (255, 255, 255))
@@ -215,12 +282,29 @@ def best_image_file(source, image_url: str | None, image_file: str | None) -> st
     return image_file
 
 
-def remove_image(name: str):
-    """Delete an archived image file (its thumbnail, if any, is kept)."""
+def _remove(path: str):
     try:
-        os.remove(os.path.join(IMG_DIR, name))
+        os.remove(path)
     except OSError:
         pass
+
+
+def picture_name(source, url: str) -> str | None:
+    """Archived picture shown at *url* on an ad page: the URL itself or — for the site's own
+    thumbnail/gallery sizes — the large variant it maps to (`Source.full_image_url`)."""
+    if name := local_name(url):
+        return name
+    try:
+        full = source.full_image_url(url) if source else url
+    except Exception:
+        return None
+    return local_name(full) if full != url else None
+
+
+def remove_image(name: str):
+    """Delete an archived picture, large and small file (its thumbnail, if any, is kept)."""
+    _remove(os.path.join(IMG_DIR, name))
+    _remove(small_path(name))
 
 
 def promote_preview(preview: str, full_url: str) -> str:
@@ -230,9 +314,16 @@ def promote_preview(preview: str, full_url: str) -> str:
     new = hashlib.sha1(full_url.encode()).hexdigest() + ext
     if new == preview:
         return preview
-    if os.path.exists(os.path.join(IMG_DIR, new)):        # lost a race: the large file is there already
+    if has_image(new):                                    # lost a race: the large file is there already
         remove_image(preview)
         return new
-    os.replace(os.path.join(IMG_DIR, preview), os.path.join(IMG_DIR, new))
-    db.rename_image_file(preview, new)
+    moved = False
+    for old_p, new_p in ((os.path.join(IMG_DIR, preview), os.path.join(IMG_DIR, new)),
+                         (small_path(preview), small_path(new))):
+        if os.path.exists(old_p):
+            os.replace(old_p, new_p)
+            moved = True
+    if moved:
+        db.rename_image_file(preview, new)
+        make_small(new)
     return new

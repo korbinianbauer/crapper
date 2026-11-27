@@ -17,10 +17,11 @@ from bs4 import BeautifulSoup
 
 import archive
 import db
+import sources
 
 logger = logging.getLogger(__name__)
 
-ASSET_DIR = os.path.join(os.path.dirname(__file__), 'archive', 'assets')
+ASSET_DIR = os.path.join(db.DATA_DIR, 'archive', 'assets')
 TOKEN = 'archive-asset:'
 MAX_BYTES = 10 * 1024 * 1024
 MAX_ASSETS_PER_PAGE = 300
@@ -150,9 +151,10 @@ def _archive_asset(url: str, cache: dict, depth: int = 0) -> str | None:
         return cache[url]
     cache[url] = None
     got = None
-    if (local := archive.local_name(url)):          # ad image we already downloaded earlier
-        with open(os.path.join(archive.IMG_DIR, local), 'rb') as f:
-            got = (f.read(), _IMG_EXT.get(os.path.splitext(local)[1], 'image/jpeg'))
+    if (local := archive.image_path(archive.local_name(url))):   # ad image we already downloaded earlier
+        with open(local, 'rb') as f:
+            got = (f.read(), 'image/webp' if local.endswith('.webp')
+                   else _IMG_EXT.get(os.path.splitext(local)[1], 'image/jpeg'))
     else:
         try:
             got = _fetch(url)
@@ -171,13 +173,17 @@ def _archive_asset(url: str, cache: dict, depth: int = 0) -> str | None:
     return cache[url]
 
 
-def archive_version(version_id: int, html: str, page_url: str, cache: dict) -> tuple[int, int]:
-    """Archive the assets of one stored page version. Returns (archived, failed)."""
+def archive_version(version_id: int, html: str, page_url: str, cache: dict,
+                    source=None) -> tuple[int, int]:
+    """Archive the assets of one stored page version. Returns (archived, failed). Ad photos we
+    already hold in the image archive (`archive.picture_name`) are not copied into the asset store:
+    the archived page shows them from there (`app.listing_version_page`)."""
     soup = BeautifulSoup(html, 'lxml')
     refs: list[str] = []
     walk_page(soup, page_url, lambda u: refs.append(u))
     mapping, failed = {}, 0
-    for u in list(dict.fromkeys(refs))[:MAX_ASSETS_PER_PAGE]:
+    refs = [u for u in dict.fromkeys(refs) if not archive.picture_name(source, u)]
+    for u in refs[:MAX_ASSETS_PER_PAGE]:
         if (h := _archive_asset(u, cache)):
             mapping[u] = h
         else:
@@ -199,7 +205,7 @@ def archive_pending(time_budget: float = 1800) -> int:
             db.mark_assets_done(v['id'])
             continue
         try:
-            ok, failed = archive_version(v['id'], html, v['url'], cache)
+            ok, failed = archive_version(v['id'], html, v['url'], cache, _source(v['source']))
         except Exception as e:
             logger.warning('Asset archiving failed for version %s: %s', v['id'], e)
             continue
@@ -208,6 +214,22 @@ def archive_pending(time_budget: float = 1800) -> int:
         logger.info('Archived %d assets (%d unavailable) for listing %s v%s',
                     ok, failed, v['listing_id'], v['version'])
     return done
+
+
+def _source(name: str):
+    try:
+        return sources.get(name)
+    except KeyError:
+        return None
+
+
+def is_photo_asset(content_type: str) -> bool:
+    """Raster image assets — what may be offloaded when it is an ad photo (never CSS, fonts, SVG)."""
+    return content_type in ('image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/avif')
+
+
+def has_asset(h: str) -> bool:
+    return bool(re.fullmatch(r'[0-9a-f]{40}', h or '')) and os.path.exists(os.path.join(ASSET_DIR, h))
 
 
 # ── serving ─────────────────────────────────────────────────────────────────────

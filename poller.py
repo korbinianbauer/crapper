@@ -3,7 +3,6 @@ disappeared listings."""
 import json
 from collections import Counter
 import logging
-import os
 import time
 from datetime import date, datetime, timedelta
 
@@ -31,7 +30,8 @@ def _upsert(source, r, seen_at) -> int:
 
 def recompress_images(source, lid):
     """Per listing: a small preview without a large variant becomes that picture's "large" file; images are
-    converted to the current storage format (once per file); the card thumbnail is made; previews that
+    converted to the current storage format (once per file) and get their small variant
+    (`archive.make_small`, what stays once the large file is offloaded); the card thumbnail is made; previews that
     are redundant (a large file exists) are dropped."""
     try:
         redundant = []
@@ -45,7 +45,7 @@ def recompress_images(source, lid):
                     archive.promote_preview(preview, full)
         for u in urls:
             if name := archive.local_name(source.full_image_url(u)):
-                archive.recompress(name)
+                archive.make_small(archive.recompress(name))
         _repair_image_refs(source, lid)                   # before the thumbnail: no stale file names
         l = db.get_listing(lid)
         best = l and archive.best_image_file(source, l['image_url'], l['image_file'])
@@ -60,8 +60,8 @@ def recompress_images(source, lid):
 def _repair_image_refs(source, lid):
     """image_file references to files that no longer exist (deleted previews) point to the picture's large
     file instead, or become NULL."""
-    def exists(name):
-        return bool(name) and os.path.exists(os.path.join(archive.IMG_DIR, name))
+    def exists(name):           # large or small file: an offloaded picture is still archived
+        return archive.has_image(name)
 
     def current(url):
         return (archive.local_name(source.full_image_url(url)) or archive.local_name(url)) if url else None

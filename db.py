@@ -8,7 +8,10 @@ import zlib
 from datetime import datetime, timedelta
 from contextlib import contextmanager
 
-DB_PATH = os.path.join(os.path.dirname(__file__), 'crapper.db')
+# Where the DB and archive/ live: next to the code, or CRAPPER_DATA (the NAS mirror keeps its pulled
+# data on a separate volume).
+DATA_DIR = os.environ.get('CRAPPER_DATA') or os.path.dirname(os.path.abspath(__file__))
+DB_PATH = os.path.join(DATA_DIR, 'crapper.db')
 
 
 # ── init / migration ──────────────────────────────────────────────────────────
@@ -1067,12 +1070,13 @@ def versions_pending_assets():
     for vid in ids:
         with get_db() as conn:
             r = conn.execute(
-                '''SELECT v.id, v.listing_id, v.version, v.raw_html, l.url
+                '''SELECT v.id, v.listing_id, v.version, v.raw_html, l.url, l.source
                    FROM listing_versions v JOIN listings l ON l.id = v.listing_id
                    WHERE v.id = ?''', (vid,)).fetchone()
         if r and r['raw_html']:
             yield {'id': r['id'], 'listing_id': r['listing_id'], 'version': r['version'],
-                   'url': r['url'], 'html': zlib.decompress(r['raw_html']).decode()}
+                   'url': r['url'], 'source': r['source'],
+                   'html': zlib.decompress(r['raw_html']).decode()}
 
 
 def get_version_assets(listing_id: int, version: int) -> dict[str, str]:

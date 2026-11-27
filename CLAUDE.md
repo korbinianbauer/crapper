@@ -112,6 +112,7 @@ price and the ML rating (`fair_delta` = asking price vs. fair price in %, negati
 | `sources/__init__.py` | `REGISTRY`, `get`, `all_sources`, `source_for_url` |
 | `sources/kleinanzeigen.py`, `sources/immoscout.py` | the two sources |
 | `pagearchive.py` | archives a stored page's CSS/fonts/images (Wayback-style) + helpers to rewrite them |
+| `offload.py` | offload of large files to the NAS mirror (`run`, `export-db`, `manifest`, `check-db`, `status`) |
 | `ml.py` | fair-price model: `Encoder`, CV model selection, `train(feature_set)`; CLI `python ml.py train <set>` |
 | `poller.py` | `poll_tracker()` / `poll_all_due()` — orchestrates source → DB |
 | `poll.py` | APScheduler cron loop (separate process) |
@@ -147,6 +148,12 @@ price and the ML rating (`fair_delta` = asking price vs. fair price in %, negati
   waits) goes through all listings of the polled trackers, gone ones included: previews of old downloads
   are moved to the large name (`archive.promote_preview`) or deleted if a large file exists, files are
   recompressed, missing thumbnails created.
+  Every picture also gets a **small variant** (`archive/images-400/<name>.webp`, WebP q75, ≤ 400 px,
+  `archive.make_small`) — the only image file the VPS keeps for good. Large files are offloaded to the NAS mirror
+  (see *Offload / NAS mirror*), so code never opens `IMG_DIR/<name>` directly: `archive.image_path` (large, else
+  small), `has_image`, `local_name` (true for either file) and the `/archive/img/` route all fall back to the small
+  file. Ad photos are not copied into `archive/assets/` any more (`archive.picture_name` → skipped in
+  `pagearchive.archive_version`); the archived page shows them from the image archive.
 - **`assets`** / **`version_assets`** — the archived page is *self-contained*
   (`pagearchive.py`): after each poll `archive_pending()` fetches every stylesheet
   (recursively: `@import`, `url()`), font and image a stored `raw_html` references into
@@ -289,6 +296,19 @@ schema (no `trackers.source` column). No backward compatibility is maintained.
   `https://api.mobile.immobilienscout24.de/expose/{id}` (same mobile UA) works and
   returns the full expose JSON (MEDIA, TOP_ATTRIBUTES, ATTRIBUTE_LIST, TEXT_AREA, MAP, …);
   it is archived verbatim as `raw_html` (JSON).
+
+## Offload / NAS mirror
+
+The VPS is the **primary** (`CRAPPER_ROLE` unset): it polls and keeps DB, small variants, thumbnails, CSS/fonts and
+assets that are not ad photos. A read-only **mirror** on the NAS (`CRAPPER_ROLE=mirror`, `CRAPPER_DATA=/data/crapper`;
+no poller, POSTs refused) pulls daily at 23:00 (`deploy/nas/crapper-pull.sh`): DB snapshot via `offload.py export-db`
+(SQLite backup API in memory, no disk on the VPS), `archive/images/` and `archive/assets/` by rsync, then uploads a
+manifest (SHA-256 of every file it holds) to `offload/`. `offload.py run` (VPS cron, 06:00) uses the newest manifest
+that is ≥ 20 h old and not the newest one — one full cycle on the NAS, incl. ZFS snapshot and off-site Pi — and
+deletes large files whose small variant exists and whose hash matches, and photo assets all of whose URLs map to an
+archived picture (`offload.offloadable_assets`). Result in `offload/status.json`. The NAS key is restricted by
+`deploy/vps/nas-gate.sh` (export-db, rsync read below `archive/`, rsync write into `offload/`; nothing else).
+Serving is decided by which files exist, not by role, so both instances run the same code — deploy the same commit.
 
 ## Deployment (Ubuntu VPS, webapps@168.119.115.32)
 

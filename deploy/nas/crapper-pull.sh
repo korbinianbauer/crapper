@@ -1,0 +1,35 @@
+#!/bin/bash
+# NAS mirror of crapper: pull a DB snapshot and the large files from the VPS, then upload a manifest
+# of everything held here. The VPS deletes its large files one cycle later, only if they are in a
+# manifest and identical (offload.py). Nothing is ever deleted on this side.
+# Runs in the crapper LXC as user crapper (crapper-pull.timer, daily 23:00 → in the 00:00 ZFS
+# snapshot → on the off-site Pi at 03:00).
+set -euo pipefail
+
+VPS=webapps@168.119.115.32
+DATA=/data/crapper
+APP=/opt/crapper
+PY=$APP/venv/bin/python
+SSH="ssh -i $HOME/.ssh/crapper-vps -o BatchMode=yes"
+
+mkdir -p "$DATA/archive/images" "$DATA/archive/assets" "$DATA/offload"
+
+# 1. DB: consistent snapshot streamed over SSH, swapped in only if it checks out
+$SSH "$VPS" export-db > "$DATA/crapper.db.part"
+$PY "$APP/offload.py" check-db "$DATA/crapper.db.part"
+mv -f "$DATA/crapper.db.part" "$DATA/crapper.db"
+
+# 2. large pictures and page assets (no --delete: what the VPS dropped stays here)
+for d in images assets; do
+  rsync -rt --partial-dir=.rsync-partial -e "$SSH" \
+    "$VPS:$d/" "$DATA/archive/$d/"
+done
+
+# 3. manifest of everything held here → VPS
+ts=$(date -u +%Y%m%dT%H%M%SZ)
+man="$DATA/offload/manifest-$ts.tsv"
+$PY "$APP/offload.py" manifest "$DATA/archive" "$man"
+rsync -t -e "$SSH" "$man" "$VPS:"
+ls -1 "$DATA"/offload/manifest-*.tsv | head -n -3 | xargs -r rm --
+
+echo "crapper pull OK ($ts)"

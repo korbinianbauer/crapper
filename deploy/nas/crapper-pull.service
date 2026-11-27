@@ -1,0 +1,12 @@
+[Unit]
+Description=crapper mirror: pull DB + large files from the VPS
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=crapper
+Environment=CRAPPER_DATA=/data/crapper
+ExecStart=/opt/crapper/deploy/nas/crapper-pull.sh
+Nice=10
+IOSchedulingClass=idle

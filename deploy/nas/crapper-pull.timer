@@ -1,0 +1,9 @@
+[Unit]
+Description=crapper mirror: daily pull at 23:00 (before the 00:00 ZFS snapshot)
+
+[Timer]
+OnCalendar=*-*-* 23:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target

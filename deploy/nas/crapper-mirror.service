@@ -1,0 +1,14 @@
+[Unit]
+Description=crapper read-only mirror (gunicorn :8002)
+After=network.target
+
+[Service]
+User=crapper
+WorkingDirectory=/opt/crapper
+EnvironmentFile=/etc/crapper-mirror.env
+ExecStart=/opt/crapper/venv/bin/gunicorn --bind 0.0.0.0:8002 --workers 1 \
+  --access-logfile - --error-logfile - app:app
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target
