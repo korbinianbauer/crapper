@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+"""Report the last crapper-pull run to Home Assistant (webhook), as ExecStopPost= of crapper-pull.service,
+so a failed run is reported too. Same pattern as nas-backup-ha-report in nas-konzept.
+
+    /var/lib/crapper-pull/status.json   written by crapper-pull.sh on every exit
+    /etc/crapper-pull-ha.conf           HA_URL=… and HA_WEBHOOK_ID=… (mode 640 root:crapper)
+
+Never exits non-zero: a failed report must not mark the pull itself as failed. The HA side raises an
+alert when no successful run has been reported for 30 h, which also covers this script failing.
+"""
+import json, os, sys, time, urllib.request
+from datetime import datetime
+
+STATUS = os.path.join(os.environ.get('STATE_DIRECTORY', '/var/lib/crapper-pull'), 'status.json')
+CONF = '/etc/crapper-pull-ha.conf'
+
+
+def die(msg):
+    print(f'HA report: {msg}')
+    sys.exit(0)
+
+
+try:
+    conf = dict(l.strip().split('=', 1) for l in open(CONF) if '=' in l and not l.lstrip().startswith('#'))
+    url = f"{conf['HA_URL'].rstrip('/')}/api/webhook/{conf['HA_WEBHOOK_ID']}"
+except (OSError, KeyError, ValueError) as e:
+    die(f'{CONF} unreadable or incomplete ({e}), nothing reported')
+try:
+    payload = json.load(open(STATUS))
+except (OSError, ValueError) as e:
+    die(f'{STATUS} missing or invalid ({e})')
+
+# systemd sets these in ExecStopPost=; empty when run by hand.
+payload.update(result=os.environ.get('SERVICE_RESULT', 'manual'),
+               exit_status=os.environ.get('EXIT_STATUS', ''),
+               reported=datetime.now().astimezone().isoformat(timespec='seconds'))
+req = urllib.request.Request(url, data=json.dumps(payload).encode(), method='POST',
+                             headers={'Content-Type': 'application/json'})
+for attempt in range(3):                       # ≤ 3 × 10 s + 2 × 5 s, well below TimeoutStopSec
+    try:
+        with urllib.request.urlopen(req, timeout=10) as r:
+            die(f'reported (HTTP {r.status})')
+    except urllib.error.HTTPError as e:        # 405 = webhook id unknown to HA (it never answers 404)
+        die(f'HTTP {e.code}' + (' — webhook id unknown or POST not allowed' if e.code == 405 else ''))
+    except OSError as e:
+        err = e
+        time.sleep(5)
+die(f'POST to {conf["HA_URL"]} failed ({err})')

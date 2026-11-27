@@ -8,5 +8,9 @@ Type=oneshot
 User=crapper
 Environment=CRAPPER_DATA=/data/crapper
 ExecStart=/opt/crapper/deploy/nas/crapper-pull.sh
+# Also runs after a failed pull; reports to Home Assistant (never fails itself).
+ExecStopPost=/opt/crapper/deploy/nas/crapper-pull-report
+# /var/lib/crapper-pull, owned by User=, for status.json
+StateDirectory=crapper-pull
 Nice=10
 IOSchedulingClass=idle

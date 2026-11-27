@@ -1,0 +1,4 @@
+# /etc/crapper-pull-ha.conf in the crapper LXC (mode 640, root:crapper).
+# The webhook id is the secret (crapper_mirror_webhook_id in HA's secrets.yaml): not in the repo.
+HA_URL=http://192.168.0.104:8123
+HA_WEBHOOK_ID=put-the-id-from-secrets.yaml-here

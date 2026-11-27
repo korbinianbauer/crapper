@@ -12,19 +12,36 @@ APP=/opt/crapper
 PY=$APP/venv/bin/python
 SSH="ssh -i $HOME/.ssh/crapper-vps -o BatchMode=yes"
 
+STATUS=${STATE_DIRECTORY:-/var/lib/crapper-pull}/status.json   # read by crapper-pull-report → HA
+
 mkdir -p "$DATA/archive/images" "$DATA/archive/assets" "$DATA/offload"
 
+# Status of this run, written on every exit (also a failed one: that's the run worth reporting).
+started=$(date -Is); stage=start; man=""
+write_status() {
+  local rc=$1 files=0
+  [ -n "$man" ] && [ -f "$man" ] && files=$(grep -vc '^#' "$man" || true)
+  printf '{"started":"%s","finished":"%s","rc":%d,"stage":"%s","manifest":"%s","files":%d,"archive_bytes":%d,"db_bytes":%d}\n' \
+    "$started" "$(date -Is)" "$rc" "$stage" "$(basename "${man:-}")" "$files" \
+    "$(du -sb "$DATA/archive" 2>/dev/null | cut -f1 || echo 0)" \
+    "$(stat -c %s "$DATA/crapper.db" 2>/dev/null || echo 0)" > "$STATUS.tmp" && mv -f "$STATUS.tmp" "$STATUS"
+}
+trap 'write_status $?' EXIT
+
+stage=db
 # 1. DB: consistent snapshot streamed over SSH, swapped in only if it checks out
 $SSH "$VPS" export-db > "$DATA/crapper.db.part"
 $PY "$APP/offload.py" check-db "$DATA/crapper.db.part"
 mv -f "$DATA/crapper.db.part" "$DATA/crapper.db"
 
+stage=files
 # 2. large pictures and page assets (no --delete: what the VPS dropped stays here)
 for d in images assets; do
   rsync -rt --partial-dir=.rsync-partial -e "$SSH" \
     "$VPS:$d/" "$DATA/archive/$d/"
 done
 
+stage=manifest
 # 3. manifest of everything held here → VPS
 ts=$(date -u +%Y%m%dT%H%M%SZ)
 man="$DATA/offload/manifest-$ts.tsv"
@@ -32,4 +49,5 @@ $PY "$APP/offload.py" manifest "$DATA/archive" "$man"
 rsync -t -e "$SSH" "$man" "$VPS:"
 ls -1 "$DATA"/offload/manifest-*.tsv | head -n -3 | xargs -r rm --
 
+stage=done
 echo "crapper pull OK ($ts)"

@@ -1,0 +1,127 @@
+# Home Assistant side of the crapper NAS mirror (HA-OS VM 192.168.0.104), same pattern as
+# nas-konzept/nas-backup/ha-nas-backup.yaml.
+#
+# crapper-pull.service (LXC 104) reports every run via webhook (crapper-pull-report, ExecStopPost=).
+# Why it matters: the VPS deletes its large files only after the NAS has pulled them. If the pull
+# stops, the VPS keeps ~330 MB/day of large pictures and runs full again in ~50 days. crapper on the
+# VPS keeps working meanwhile, so nothing else would notice.
+#
+#   * `automation:` is `!include automations.yaml` in configuration.yaml: the automation goes there.
+#   * `ha core check` does NOT catch template errors; check the log after the restart.
+#
+# secrets.yaml:
+#   crapper_mirror_webhook_id: <32 chars>   (the same id is in /etc/crapper-pull-ha.conf in LXC 104)
+
+# ============ /config/configuration.yaml ============
+recorder:
+  include:
+    entity_globs:
+      - sensor.crapper_mirror_*
+      - binary_sensor.crapper_mirror_*
+
+template:
+  # ===================== crapper mirror: nightly pull (LXC 104) =================
+  - trigger:
+      - trigger: webhook
+        webhook_id: !secret crapper_mirror_webhook_id
+        allowed_methods: [POST]
+        # The container reports from the LAN.
+        local_only: true
+    sensor:
+      - name: "crapper Mirror Letzter Lauf"
+        unique_id: crapper_mirror_letzter_lauf
+        device_class: timestamp
+        state: "{{ trigger.json.finished }}"
+        attributes:
+          result: "{{ trigger.json.result }}"
+          exit_status: "{{ trigger.json.exit_status }}"
+          rc: "{{ trigger.json.rc }}"
+          # start | db | files | manifest | done: where a failed run stopped
+          stage: "{{ trigger.json.stage }}"
+          manifest: "{{ trigger.json.manifest }}"
+          gestartet: "{{ trigger.json.started }}"
+
+      - name: "crapper Mirror Letzter Erfolg"
+        unique_id: crapper_mirror_letzter_erfolg
+        device_class: timestamp
+        # Only a complete run counts (DB, files and manifest uploaded); a failed run keeps the
+        # previous value -- that is what the overdue check below needs.
+        state: >
+          {{ trigger.json.finished
+             if trigger.json.rc | int(1) == 0 and trigger.json.stage == 'done'
+             else this.state }}
+
+      - name: "crapper Mirror Dauer"
+        unique_id: crapper_mirror_dauer
+        device_class: duration
+        unit_of_measurement: s
+        state_class: measurement
+        state: >
+          {{ (trigger.json.finished | as_datetime
+              - trigger.json.started | as_datetime).total_seconds() | round(0) }}
+
+      - name: "crapper Mirror Archiv"
+        unique_id: crapper_mirror_archiv
+        device_class: data_size
+        unit_of_measurement: B
+        state_class: measurement
+        # Large pictures + page assets held on the NAS (du -sb archive/).
+        state: "{{ trigger.json.archive_bytes }}"
+
+      - name: "crapper Mirror Dateien"
+        unique_id: crapper_mirror_dateien
+        state_class: measurement
+        icon: mdi:image-multiple-outline
+        # Entries of the manifest uploaded to the VPS (0 if the run stopped before it).
+        state: "{{ trigger.json.files }}"
+
+    binary_sensor:
+      - name: "crapper Mirror Stoerung"
+        unique_id: crapper_mirror_stoerung
+        device_class: problem
+        state: >
+          {{ trigger.json.rc | int(1) != 0 or trigger.json.stage != 'done'
+             or trigger.json.result not in ['success', 'manual'] }}
+
+  # State-based (no trigger:), so HA keeps re-evaluating: a pull that never runs sends no webhook.
+  - binary_sensor:
+      - name: "crapper Mirror Ueberfaellig"
+        unique_id: crapper_mirror_ueberfaellig
+        device_class: problem
+        # Timer daily 23:00; 30 h covers one long run. "unknown" (nothing ever reported) does not
+        # count as overdue, so the sensor stays quiet until the first report; after that the
+        # timestamp survives HA restarts (trigger-based template sensor).
+        state: >
+          {% set t = states('sensor.crapper_mirror_letzter_erfolg') %}
+          {{ t not in ['unknown', 'unavailable', '']
+             and (now() - t | as_datetime) > timedelta(hours=30) }}
+
+# ============ /config/automations.yaml ============
+- id: crapper_mirror_stoerung_melden
+  alias: "crapper Mirror: Stoerung melden"
+  description: >-
+    Meldet einen fehlgeschlagenen oder seit ueber 30 h ausgebliebenen Pull des crapper-Mirrors
+    (LXC 104). Ohne Pull loescht der VPS nichts und laeuft in ~50 Tagen wieder voll.
+  mode: queued
+  max: 4
+  triggers:
+    - trigger: state
+      entity_id:
+        - binary_sensor.crapper_mirror_stoerung
+        - binary_sensor.crapper_mirror_ueberfaellig
+      to: "on"
+      for: "00:05:00"
+  conditions: []
+  actions:
+    - action: persistent_notification.create
+      data:
+        title: "crapper-Mirror gestoert"
+        message: >-
+          {% set s = 'sensor.crapper_mirror_letzter_lauf' %}
+          {{ 'Kein erfolgreicher Pull seit '
+             ~ states('sensor.crapper_mirror_letzter_erfolg')
+             ~ ' -- der VPS loescht nichts, bis wieder gepullt wird.'
+             if 'ueberfaellig' in trigger.entity_id
+             else 'Pull fehlgeschlagen in Schritt ' ~ state_attr(s, 'stage')
+                  ~ ' (' ~ state_attr(s, 'result') ~ ', rc ' ~ state_attr(s, 'rc') ~ ')'
+                  ~ ' -- journalctl -u crapper-pull in LXC 104' }}
