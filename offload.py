@@ -16,12 +16,14 @@ CSS, fonts, SVGs and other site graphics stay.
     python offload.py export-db           primary: consistent DB copy to stdout (NAS pull)
     python offload.py manifest ROOT OUT   NAS: write the manifest of ROOT/{images,assets}
     python offload.py check-db FILE       NAS: integrity check of a pulled DB copy (exit 1 if bad)
-    python offload.py status              primary: what is still waiting to be offloaded
+    python offload.py status              primary: disk, large files still here, last run (one JSON
+                                          line; the NAS passes it on to Home Assistant)
 """
 import hashlib
 import json
 import logging
 import os
+import shutil
 import sqlite3
 import sys
 import time
@@ -169,6 +171,20 @@ def run(dry_run: bool = False) -> dict:
     return stats
 
 
+def status() -> dict:
+    """What the NAS reports to Home Assistant about this instance: disk of the data directory, large
+    files not yet offloaded, and the last offload run (offload/status.json, None before the first)."""
+    disk = shutil.disk_usage(db.DATA_DIR)
+    try:
+        with open(os.path.join(OFFLOAD_DIR, 'status.json')) as f:
+            last = json.load(f)
+    except (OSError, ValueError):
+        last = None
+    return {'at': datetime.now(timezone.utc).isoformat(timespec='seconds'),
+            'disk': {'total': disk.total, 'used': disk.used, 'free': disk.free},
+            **pending(), 'last_run': last}
+
+
 def pending() -> dict:
     """Large pictures still on this instance (= not yet offloaded), with their size."""
     import archive
@@ -244,7 +260,7 @@ def main(argv):
     if cmd == 'run':
         print(json.dumps(run(dry_run='--dry-run' in argv), indent=1))
     elif cmd == 'status':
-        print(json.dumps(pending(), indent=1))
+        print(json.dumps(status()))
     elif cmd == 'export-db':
         export_db()
     elif cmd == 'manifest' and len(argv) == 4:

@@ -6,6 +6,10 @@
 # stops, the VPS keeps ~330 MB/day of large pictures and runs full again in ~50 days. crapper on the
 # VPS keeps working meanwhile, so nothing else would notice.
 #
+# The VPS's own data (disk, large files still there, last deletion run) comes in the same report:
+# crapper-pull asks the VPS (`nas-gate.sh status`) at the end of every run. So it is daily, and
+# "unavailable" when the VPS could not be asked. The disk is the whole VPS (all web projects).
+#
 #   * `automation:` is `!include automations.yaml` in configuration.yaml: the automation goes there.
 #   * `ha core check` does NOT catch template errors; check the log after the restart.
 #
@@ -16,8 +20,10 @@
 recorder:
   include:
     entity_globs:
-      - sensor.crapper_mirror_*
-      - binary_sensor.crapper_mirror_*
+      - sensor.crapper_*
+      - binary_sensor.crapper_*
+      - sensor.vps_*
+      - binary_sensor.vps_*
 
 template:
   # ===================== crapper mirror: nightly pull (LXC 104) =================
@@ -75,7 +81,63 @@ template:
         # Entries of the manifest uploaded to the VPS (0 if the run stopped before it).
         state: "{{ trigger.json.files }}"
 
+      # ---- reported by the VPS (trigger.json.vps; null if it could not be asked) ----
+      - name: "VPS Speicher frei"
+        unique_id: vps_speicher_frei
+        device_class: data_size
+        unit_of_measurement: B
+        state_class: measurement
+        availability: "{{ trigger.json.vps is not none }}"
+        state: "{{ trigger.json.vps.disk.free if trigger.json.vps else none }}"
+        attributes:
+          gesamt: "{{ trigger.json.vps.disk.total if trigger.json.vps else none }}"
+          belegt: "{{ trigger.json.vps.disk.used if trigger.json.vps else none }}"
+          erhoben: "{{ trigger.json.vps.at if trigger.json.vps else none }}"
+
+      - name: "VPS Speicher belegt"
+        unique_id: vps_speicher_belegt
+        unit_of_measurement: "%"
+        state_class: measurement
+        icon: mdi:harddisk
+        availability: "{{ trigger.json.vps is not none }}"
+        state: >
+          {{ (100 * trigger.json.vps.disk.used / trigger.json.vps.disk.total) | round(1)
+             if trigger.json.vps else none }}
+
+      - name: "crapper VPS Ausstehend"
+        unique_id: crapper_vps_ausstehend
+        device_class: data_size
+        unit_of_measurement: B
+        state_class: measurement
+        # Large pictures still on the VPS (not yet deleted there). Normal: ~1-2 days of new
+        # pictures (~0.7 GB). Growing day by day = the deletion is not happening.
+        availability: "{{ trigger.json.vps is not none }}"
+        state: "{{ trigger.json.vps.large_pending_bytes if trigger.json.vps else none }}"
+        attributes:
+          dateien: "{{ trigger.json.vps.large_pending if trigger.json.vps else none }}"
+
+      - name: "crapper VPS Letzte Loeschung"
+        unique_id: crapper_vps_letzte_loeschung
+        device_class: timestamp
+        # offload.py run on the VPS (cron 06:00); none before its first run.
+        availability: "{{ trigger.json.vps is not none and trigger.json.vps.last_run is not none }}"
+        state: "{{ trigger.json.vps.last_run.at if trigger.json.vps and trigger.json.vps.last_run else none }}"
+        attributes:
+          manifest: "{{ trigger.json.vps.last_run.manifest if trigger.json.vps and trigger.json.vps.last_run else none }}"
+          bilder_geloescht: "{{ trigger.json.vps.last_run.images_deleted if trigger.json.vps and trigger.json.vps.last_run else none }}"
+          seiten_dateien_geloescht: "{{ trigger.json.vps.last_run.assets_deleted if trigger.json.vps and trigger.json.vps.last_run else none }}"
+          freigegeben: "{{ trigger.json.vps.last_run.bytes_freed if trigger.json.vps and trigger.json.vps.last_run else none }}"
+          # Files that differ from the NAS copy and were therefore kept: should stay 0.
+          abweichend: "{{ trigger.json.vps.last_run.mismatch if trigger.json.vps and trigger.json.vps.last_run else none }}"
+
     binary_sensor:
+      - name: "VPS Speicher knapp"
+        unique_id: vps_speicher_knapp
+        device_class: problem
+        # < 3 GiB free: ~9 days of large pictures if the deletion stops; other projects share it.
+        availability: "{{ trigger.json.vps is not none }}"
+        state: "{{ trigger.json.vps.disk.free < 3 * 1024**3 if trigger.json.vps else none }}"
+
       - name: "crapper Mirror Stoerung"
         unique_id: crapper_mirror_stoerung
         device_class: problem
@@ -96,6 +158,16 @@ template:
           {{ t not in ['unknown', 'unavailable', '']
              and (now() - t | as_datetime) > timedelta(hours=30) }}
 
+      - name: "crapper VPS Loeschung Ueberfaellig"
+        unique_id: crapper_vps_loeschung_ueberfaellig
+        device_class: problem
+        # The 06:00 deletion on the VPS has not run for 30 h (cron gone, script failing). Seen
+        # only via the nightly report, so it shows up at the latest one report later.
+        state: >
+          {% set t = states('sensor.crapper_vps_letzte_loeschung') %}
+          {{ t not in ['unknown', 'unavailable', '']
+             and (now() - t | as_datetime) > timedelta(hours=30) }}
+
 # ============ /config/automations.yaml ============
 - id: crapper_mirror_stoerung_melden
   alias: "crapper Mirror: Stoerung melden"
@@ -109,16 +181,26 @@ template:
       entity_id:
         - binary_sensor.crapper_mirror_stoerung
         - binary_sensor.crapper_mirror_ueberfaellig
+        - binary_sensor.crapper_vps_loeschung_ueberfaellig
+        - binary_sensor.vps_speicher_knapp
       to: "on"
       for: "00:05:00"
   conditions: []
   actions:
     - action: persistent_notification.create
       data:
-        title: "crapper-Mirror gestoert"
+        title: >-
+          {{ 'VPS: Speicher knapp' if 'speicher' in trigger.entity_id
+             else 'crapper-Mirror gestoert' }}
         message: >-
           {% set s = 'sensor.crapper_mirror_letzter_lauf' %}
-          {{ 'Kein erfolgreicher Pull seit '
+          {{ 'Nur noch ' ~ (states('sensor.vps_speicher_frei') | float(0) / 1024**3) | round(1)
+             ~ ' GiB frei auf dem VPS (' ~ states('sensor.vps_speicher_belegt') ~ ' % belegt).'
+             if 'speicher' in trigger.entity_id
+             else 'Die Loeschung auf dem VPS (offload.py run, cron 06:00) lief seit '
+                  ~ states('sensor.crapper_vps_letzte_loeschung') ~ ' nicht mehr.'
+             if 'loeschung' in trigger.entity_id
+             else 'Kein erfolgreicher Pull seit '
              ~ states('sensor.crapper_mirror_letzter_erfolg')
              ~ ' -- der VPS loescht nichts, bis wieder gepullt wird.'
              if 'ueberfaellig' in trigger.entity_id

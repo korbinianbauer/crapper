@@ -19,12 +19,16 @@ mkdir -p "$DATA/archive/images" "$DATA/archive/assets" "$DATA/offload"
 # Status of this run, written on every exit (also a failed one: that's the run worth reporting).
 started=$(date -Is); stage=start; man=""
 write_status() {
-  local rc=$1 files=0
+  local rc=$1 files=0 vps
   [ -n "$man" ] && [ -f "$man" ] && files=$(grep -vc '^#' "$man" || true)
-  printf '{"started":"%s","finished":"%s","rc":%d,"stage":"%s","manifest":"%s","files":%d,"archive_bytes":%d,"db_bytes":%d}\n' \
+  # The VPS's own view (disk, large files still there, last offload): also when the pull failed,
+  # "null" if the VPS can't be reached or answers garbage.
+  vps=$(timeout 120 $SSH -o ConnectTimeout=20 "$VPS" status 2>/dev/null \
+        | $PY -c 'import json,sys; print(json.dumps(json.loads(sys.stdin.read())))' 2>/dev/null) || vps=null
+  printf '{"started":"%s","finished":"%s","rc":%d,"stage":"%s","manifest":"%s","files":%d,"archive_bytes":%d,"db_bytes":%d,"vps":%s}\n' \
     "$started" "$(date -Is)" "$rc" "$stage" "$(basename "${man:-}")" "$files" \
     "$(du -sb "$DATA/archive" 2>/dev/null | cut -f1 || echo 0)" \
-    "$(stat -c %s "$DATA/crapper.db" 2>/dev/null || echo 0)" > "$STATUS.tmp" && mv -f "$STATUS.tmp" "$STATUS"
+    "$(stat -c %s "$DATA/crapper.db" 2>/dev/null || echo 0)" "${vps:-null}" > "$STATUS.tmp" && mv -f "$STATUS.tmp" "$STATUS"
 }
 trap 'write_status $?' EXIT
 
