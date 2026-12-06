@@ -161,12 +161,16 @@ template:
       - name: "crapper VPS Loeschung Ueberfaellig"
         unique_id: crapper_vps_loeschung_ueberfaellig
         device_class: problem
-        # The 06:00 deletion on the VPS has not run for 30 h (cron gone, script failing). Seen
-        # only via the nightly report, so it shows up at the latest one report later.
+        # The 06:00 deletion on the VPS had not run for 30 h when the VPS was last asked (cron
+        # gone, script failing). Measured against the report time ("erhoben"), not now(): the
+        # VPS is asked only once a day at ~23:00, so against now() the age of the last seen
+        # deletion passes 30 h every afternoon although it ran that morning. A report that stops
+        # coming is crapper_mirror_ueberfaellig's job.
         state: >
           {% set t = states('sensor.crapper_vps_letzte_loeschung') %}
-          {{ t not in ['unknown', 'unavailable', '']
-             and (now() - t | as_datetime) > timedelta(hours=30) }}
+          {% set at = state_attr('sensor.vps_speicher_frei', 'erhoben') %}
+          {{ t not in ['unknown', 'unavailable', ''] and at is not none
+             and (at | as_datetime - t | as_datetime) > timedelta(hours=30) }}
 
 # ============ /config/automations.yaml ============
 - id: crapper_mirror_stoerung_melden
