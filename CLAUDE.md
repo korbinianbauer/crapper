@@ -249,6 +249,7 @@ price and the ML rating (`fair_delta` = asking price vs. fair price in %, negati
   the `price_index_window` days up to D (default 7; `NULL` below 5 listings). Deliberately not "all listings alive": the long-listed
   stock is overpriced (cheap flats go fast), so such an index drifts whenever the stock is replaced — e.g. after training, the
   stock the model was fitted on (ratio ≈ 1 by construction) gets replaced by cheaper new listings (Nov/Dec 2026: −5 % artefact).
+  The charts of flat/house trackers (index and median line) begin on the base day; other trackers show their full history.
   A tracker's **initial stock** (memberships found within 12 h of its first find, `priceindex.initial_stock`) never counts as new.
   Stored values are raw; the chart divides by the value of the base day `price_index_base` (= 100, set on the settings page with
   the window; a new model does not shift the curve). Window change → full recompute.

@@ -216,13 +216,23 @@ def _median_price(cards: list[dict]) -> float | None:
     return statistics.median(prices) if prices else None
 
 
+_ESTATE_URL = re.compile(r'(wohnung|haus)-(mieten|kaufen)')
+
+
+def _is_estate(trackers: list[dict]) -> bool:
+    """An enabled flat/house search among `trackers` (a tracker or a group with its members)?"""
+    return any(t['enabled'] and _ESTATE_URL.search(t.get('url') or '') for t in trackers)
+
+
 def _price_index(items: list[dict], fair_map: dict, today: date | None = None,
-                 gap_days: set[str] | None = None, stored: dict | None = None, base: str | None = None) -> dict:
+                 gap_days: set[str] | None = None, stored: dict | None = None, base: str | None = None,
+                 start: str | None = None) -> dict:
     """Chart data of a tracker: hedonic price index of new listings (left axis) + median asking price (right axis).
 
     `index` comes from the table `price_index` (`stored`: day → raw value, written after each poll and
     corrected retroactively, see priceindex.py); without stored values it is computed on the fly. It is
     divided by its value on the base day `base` (setting `price_index_base`), so that day = 1 (100 %).
+    With `start` (ISO date) the chart begins on that day (real-estate trackers: the base day).
     `median` is the median asking price of the listings alive that day (prices forward-filled
     between observations; a listing counts until the day it was last seen).
     Returns `{'points': [{'t', 'index', 'median'}], 'trained': ['YYYY-MM-DD', …]}`."""
@@ -269,6 +279,9 @@ def _price_index(items: list[dict], fair_map: dict, today: date | None = None,
         iso = day.isoformat()
         out.append({'t': iso, 'index': idx.get(iso),
                     'median': None if iso in gap_days else med(prices)})
+    if start:
+        out = [p for p in out if p['t'] >= start]
+        trained = [d for d in trained if d >= start]
     while out and out[0]['index'] is None and out[0]['median'] is None:
         out.pop(0)
     return {'points': out, 'trained': trained}
@@ -468,7 +481,8 @@ def index(tracker_id):
                 (problems[m['id']] for m in members if m['id'] in problems), None),
             'trend': _price_index([cards[i] for i in ids], fair_map,
                                   gap_days=set().union(*(gaps.get(i, set()) for i in [t['id']] + [m['id'] for m in members])),
-                                  stored=stored_idx.get(t['id']), base=idx_base),
+                                  stored=stored_idx.get(t['id']), base=idx_base,
+                                  start=idx_base if _is_estate([t] + members) else None),
         })
 
     hidden = [{
