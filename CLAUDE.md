@@ -113,6 +113,7 @@ price and the ML rating (`fair_delta` = asking price vs. fair price in %, negati
 | `sources/kleinanzeigen.py`, `sources/immoscout.py` | the two sources |
 | `pagearchive.py` | archives a stored page's CSS/fonts/images (Wayback-style) + helpers to rewrite them |
 | `offload.py` | offload of large files to the NAS mirror (`run`, `export-db`, `manifest`, `check-db`, `status`) |
+| `priceindex.py` | stored daily price index: compute, `recompute`, `update_daily`, CLI |
 | `ml.py` | fair-price model: `Encoder`, CV model selection, `train(feature_set)`; CLI `python ml.py train <set>` |
 | `poller.py` | `poll_tracker()` / `poll_all_due()` — orchestrates source → DB |
 | `poll.py` | APScheduler cron loop (separate process) |
@@ -190,9 +191,8 @@ price and the ML rating (`fair_delta` = asking price vs. fair price in %, negati
   just a cellar/side area for small values); `_cost.add` is null when the ad names no Nebenkosten.
   Models are pickled via joblib; `ml.py` is always run as an importable module
   (`_ml.train`) and `_load_artifact` also loads older models pickled under `__main__`.
-  Workflow for new listings (run on the server, venv):
-  read the new listings' texts (ad description + Details block) yourself, save them with
-  `db.save_listing_features`, then `ml.predict`. Read negations carefully ("kein Aufzug", "ohne
+  Workflow for new listings: the project skill `extract-features` (`.claude/skills/extract-features/`) — export from the
+  VPS, Haiku subagents read the ads in batches, validation, import with `db.save_listing_features` + `ml.predict`. Read negations carefully ("kein Aufzug", "ohne
   Einbauküche"), ignore wish lists in Tausch ads, skip wanted ads ("Suche …"); place→km distances are
   estimated by the agent from the town.
 - **Unified model (`immobilie_v1`, `definition.unified`)**: ONE feature set / ONE model for flats AND houses, rent AND
@@ -205,10 +205,19 @@ price and the ML rating (`fair_delta` = asking price vs. fair price in %, negati
   (`ml.train_unified`, algo `masked_boosting` — `init_db` keeps that algo). CV (3×5-fold) gives out-of-fold predictions of BOTH outputs.
   Every listing is predicted for both offers: `fair_prices.fair_price` = own offer, `fair_other` = the other offer;
   `listing_predictions.data` has `fair_miete` and `fair_kauf`. Rating code is unchanged (own offer). Plausibility windows per offer
-  (`definition.plausible`: miete 4–60, kauf 1500–15000 €/m²); `definition.exclude` (`tausch`, `wg`, `niessbrauch`) = listing is neither
-  trained on nor rated (`per_range` [0,0]). The cross-offer prediction of a listing (rent of a sale ad, price of a rent ad) cannot be
+  (`definition.plausible`: miete 4–60, kauf 1500–15000 €/m²); `definition.exclude` (`tausch`, `wg`, `niessbrauch`, `wbs`, `einkommensstufe`) = listing is neither
+  trained on nor rated (`per_range` [0,0]). `wbs` = Wohnberechtigungsschein / geförderte Wohnung required, `einkommensstufe` =
+  EOF-Einkommensstufe (EK I=1 … V=5): the asking price of an EOF flat is the *zumutbare* rent of that income stage, not the market rent.
+  Only set them where the ad mentions it (absent = no). The cross-offer prediction of a listing (rent of a sale ad, price of a rent ad) cannot be
   validated — no listing has both prices; `metrics.ratio` (implied purchase price ÷ monthly rent, median/p10/p90) is the sanity check
   (13.11.2026: median 252, 10–90 % 181–325; CV median error rent 9.4 %, sale 10.3 %).
+  `gewerblich` = the *offering party* is a business: Makler, Hausverwaltung, Bauträger/Projektentwickler, Wohnungsunternehmen,
+  bank, Gästehaus/operator, Zwangsversteigerungs-Dienste (Argetra). Read the provider block, not only the platform flag: ImmoScout
+  `AGENTS_INFO` (company) / `obj_privateOffer`; Kleinanzeigen "Privater/Gewerblicher Nutzer". Platforms that list for **private** owners
+  are NOT gewerblich even with a business account/flag (Ohne Makler "Privat von …", ohne-makler.net, Tauschwohnung, Wohnungsswap,
+  123provisionsfrei, Immobilien Sherpa/Privatverkauf Profis, immo-for-less, Vermietassistent, Immo-Provisionsfrei); a private account
+  whose text names a Makler/Bauträger or "Provision: Mit Provision" IS. Made consistent for all listings on 12.12.2026 (598 corrected —
+  the old stock had nearly every ImmoScout Makler as false, new extractions flagged private persons as true; this skewed the model).
   Extraction (by the agent, never a script): save into `immobilie_v1` only, always with `_angebot`; houses add `grundstueck`
   and a house `typ`. Migrated listings have `_todo` = new features still to read from the ad (`seelage`, `denkmal`, `niessbrauch`;
   sale also `ausstattung`, `zustand`) — remove the keys from `_todo` when filled in. `dist_schliersee` is computed from the PLZ
@@ -235,6 +244,20 @@ price and the ML rating (`fair_delta` = asking price vs. fair price in %, negati
   active model (default: newest), `fair_offset_<feature_set_id>` = manual offset in % (-10 → shown fair
   price is 10 % below the ML prediction, to bridge asking prices vs. real deals). The offset is applied
   at read time (`db.get_fair_price_map` / `get_fair_price`); `fair_prices` always stores the raw prediction.
+- **`price_index`** — stored hedonic price index of **new listings** (`priceindex.py`) per tracker (a group incl. its members)
+  and day D: geometric mean of (normalised *first* asking price ÷ raw model prediction) over the listings that first appeared in
+  the `price_index_window` days up to D (default 7; `NULL` below 5 listings). Deliberately not "all listings alive": the long-listed
+  stock is overpriced (cheap flats go fast), so such an index drifts whenever the stock is replaced — e.g. after training, the
+  stock the model was fitted on (ratio ≈ 1 by construction) gets replaced by cheaper new listings (Nov/Dec 2026: −5 % artefact).
+  A tracker's **initial stock** (memberships found within 12 h of its first find, `priceindex.initial_stock`) never counts as new.
+  Stored values are raw; the chart divides by the value of the base day `price_index_base` (= 100, set on the settings page with
+  the window; a new model does not shift the curve). Window change → full recompute.
+  `poller.poll_all_due` rewrites yesterday + today after every scheduled poll (`priceindex.update_daily`). Listings without features/prediction
+  are missing at that point; **retroactive correction** is automatic: `ml.refresh_predictions` (called by `ml.predict` for new listings,
+  by training and by choosing/deleting the active model) recomputes from the first price observation of the affected listings (all days
+  for a model change). By hand: `python priceindex.py recompute [tracker_id] [--since YYYY-MM-DD]` (~4 s for everything).
+  The frontpage chart reads the stored index (live fallback if a tracker has none); the median line is still computed on the fly.
+  Never cache anything date-dependent in `priceindex._IDX_CACHE` — only the per-listing ratios.
 - **`settings`** — `poll_cron` (default `0 4 * * *`), `search_pages`, `detail_block_<source>` (JSON
   `{delay, next}`: persistent pacing of ad-page fetches — `delay` = seconds between two requests of the source
   (starts at its minimum, always within 1 s … 4 h; ImmoScout 5 s … 4 min, `poller.BACKOFF_PACING`), ×2 after every HTTP 403/429 (`RateLimited` from the source), ×0.5 after
@@ -261,8 +284,12 @@ schema (no `trackers.source` column). No backward compatibility is maintained.
 
 - Search cards (newer layout): the `<a>` only wraps the image (text = photo count);
   title + image URL come from the embedded `ld+json` ImageObject.
-- Search hits get their full ad page fetched + archived at most every 20 h
-  (`Source.archive_details`, `poller._fetch_detail`): all images, description,
+- Search hits get their full ad page fetched + archived (`Source.archive_details`, `poller._fetch_detail`)
+  only when due (`db.detail_queue`): daily (≥ 20 h) during the first 7 days after `first_seen`, then weekly
+  (≥ 7 d − 4 h) — or earlier when `listings.detail_dirty` is set: the price changed (`db.add_price` returned True)
+  or the search card's title/location/image differs from the previous *search card* (`listings.search_sig`,
+  `db.note_search_card`; never compared with the full page, whose fields differ and would flip-flop). A
+  successful full fetch (`db.mark_detail`) clears the flag. Stored data: all images, description,
   details, original HTML → `listing_versions` + `archive/images/`.
   A poll runs in **two phases** (`poller._poll`): first all trackers' searches
   (prices, memberships, deactivation), then one queue (`poller._drain`) of the

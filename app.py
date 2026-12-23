@@ -217,11 +217,12 @@ def _median_price(cards: list[dict]) -> float | None:
 
 
 def _price_index(items: list[dict], fair_map: dict, today: date | None = None,
-                 gap_days: set[str] | None = None, stored: dict | None = None) -> dict:
-    """Chart data of a tracker: hedonic price index (left axis) + median asking price (right axis).
+                 gap_days: set[str] | None = None, stored: dict | None = None, base: str | None = None) -> dict:
+    """Chart data of a tracker: hedonic price index of new listings (left axis) + median asking price (right axis).
 
-    `index` comes from the table `price_index` (`stored`: day → value, written after each poll and
-    corrected retroactively, see priceindex.py); without stored values it is computed on the fly.
+    `index` comes from the table `price_index` (`stored`: day → raw value, written after each poll and
+    corrected retroactively, see priceindex.py); without stored values it is computed on the fly. It is
+    divided by its value on the base day `base` (setting `price_index_base`), so that day = 1 (100 %).
     `median` is the median asking price of the listings alive that day (prices forward-filled
     between observations; a listing counts until the day it was last seen).
     Returns `{'points': [{'t', 'index', 'median'}], 'trained': ['YYYY-MM-DD', …]}`."""
@@ -232,9 +233,11 @@ def _price_index(items: list[dict], fair_map: dict, today: date | None = None,
         trained = sorted({(fair_map[it['id']].get('trained_at') or '')[:10] for it in items
                           if fair_map.get(it['id']) and fair_map[it['id']].get('raw')
                           and fair_map[it['id']].get('trained_at')})
-    else:
-        live, trained = priceindex.index_by_day(items, fair_map, today)
+    else:       # not stored yet (new tracker): listings of a tracker's first poll are never "new"
+        stock = priceindex.initial_stock()
+        live, trained = priceindex.index_by_day([dict(it, stock=it['id'] in stock) for it in items], fair_map, today)
         idx = {d: v[0] for d, v in live.items()}
+    idx = priceindex.rebase(idx, base)
     raw = []                                       # (start, end, [(day, price)]) for the median
     for it in items:
         pts = [(date.fromisoformat(h['t'][:10]), h['price']) for h in it['history'] if h['price'] is not None]
@@ -428,6 +431,7 @@ def index(tracker_id):
     problems = db.get_price_problems()
     gaps = db.get_gap_days()
     stored_idx = db.get_price_index()
+    idx_base = priceindex.base_day()
     tracker_cards = []
     for t in trackers:
         t['listing_count'] = counts.get(t['id'], 0)
@@ -464,7 +468,7 @@ def index(tracker_id):
                 (problems[m['id']] for m in members if m['id'] in problems), None),
             'trend': _price_index([cards[i] for i in ids], fair_map,
                                   gap_days=set().union(*(gaps.get(i, set()) for i in [t['id']] + [m['id'] for m in members])),
-                                  stored=stored_idx.get(t['id'])),
+                                  stored=stored_idx.get(t['id']), base=idx_base),
         })
 
     hidden = [{
@@ -1070,8 +1074,9 @@ def settings_fair_pricing():
     with_fs = {fs['tracker_id'] for fs in sets}
     without = [dict(t, listing_count=counts.get(t['id'], 0)) for t in db.get_trackers(groups=False)
                if t['id'] not in with_fs]
+    pidx = {'window': priceindex.window_days(), 'base': priceindex.base_day(), 'default_window': priceindex.DEFAULT_WINDOW}
     return render_template('settings_fair_pricing.html', sets=sets, without=without, cost_fields=COST_FIELDS,
-                           pages=SETTINGS_PAGES, page='fair_pricing')
+                           pidx=pidx, pages=SETTINGS_PAGES, page='fair_pricing')
 
 
 @app.route('/settings/fair-pricing/status')
@@ -1186,6 +1191,34 @@ def settings_set_offset(fs_id):
     else:
         db.set_fair_offset(fs_id, round(pct, 2))
         flash(f'Offset {pct:+g} % gespeichert.', 'ok')
+    return redirect(url_for('settings_fair_pricing'))
+
+
+@app.route('/settings/price-index', methods=['POST'])
+@login_required
+@csrf_protect
+def settings_price_index():
+    """Window (days a listing counts as new) and base day (= 100) of the price index. A changed window
+    rewrites the whole stored index; the base day only rescales at read time."""
+    try:
+        window = int(request.form.get('window', '').strip())
+    except ValueError:
+        window = 0
+    base = request.form.get('base', '').strip()
+    try:
+        if base:
+            date.fromisoformat(base)
+    except ValueError:
+        base = None
+    if not 1 <= window <= 90 or base is None:
+        flash('Fenster muss 1–90 Tage sein, Basistag ein Datum (JJJJ-MM-TT) oder leer.', 'error')
+        return redirect(url_for('settings_fair_pricing'))
+    changed = window != priceindex.window_days()
+    db.set_setting('price_index_window', str(window))
+    db.set_setting('price_index_base', base)
+    if changed:
+        priceindex.recompute()
+    flash(f'Preisindex: Fenster {window} Tage, Basis {base or "keine (Rohwert)"}.', 'ok')
     return redirect(url_for('settings_fair_pricing'))
 
 

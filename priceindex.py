@@ -1,8 +1,15 @@
-"""Hedonic price index (fair-price model) — computed per tracker and stored per day.
+"""Hedonic price index of NEW listings (fair-price model) — computed per tracker and stored per day.
 
-Per day: geometric mean of (normalised asking price / model fair price) over all listings alive that
-day (see `index_by_day`). The values are persisted in `price_index` so that
+Per day D: geometric mean of (normalised initial asking price / model fair price) over the listings that
+first appeared in the `window` days up to D (`price_index_window`, default 7). Only fresh listings count:
+the stock that stays online for long is systematically overpriced (cheap flats are let quickly), so an
+index over all listings alive drifts whenever its composition changes (e.g. after training, when the
+stock the model was fitted on is replaced by new listings). Listings already there at a tracker's first
+poll are never "new" (their real start is unknown). Price cuts of a listing later on do not count —
+the index measures the asking prices of new offers.
 
+The stored values are raw (level = new listings vs. the model); the chart divides them by the value of
+the base day (`price_index_base`, ISO date — that day = 100). The values are persisted in `price_index` so that
 * the daily poll appends today's value when it is finished (`update_daily`, called by
   `poller.poll_all_due`) — listings that have no features/prediction yet are missing from it;
 * once those are extracted and predicted (or the model changes), the history is corrected
@@ -19,71 +26,105 @@ import ml
 
 logger = logging.getLogger(__name__)
 
-MIN_INDEX_N = 3             # fewer comparable listings on a day → no index value
+MIN_INDEX_N = 5             # fewer new listings in the window → no index value
+DEFAULT_WINDOW = 7          # days
 _IDX_CACHE: dict = {}
 
 
-def index_series(card: dict, fair: dict | None):
-    """(start, end, [(day, price/fair)], model trained_at) of one listing for the model-based index.
-    The ratio is the *normalised* asking price (rents incl. Nebenkosten/Heizung …, `ml.effective_price`)
-    divided by the raw model prediction. Implausible prices (excluded from training) are skipped."""
-    if not fair or not fair.get('raw'):
+def window_days() -> int:
+    try:
+        return max(1, min(90, int(db.get_setting('price_index_window', str(DEFAULT_WINDOW)))))
+    except ValueError:
+        return DEFAULT_WINDOW
+
+
+def base_day() -> str:
+    """ISO date whose index value is shown as 100 ('' = no rescaling)."""
+    return db.get_setting('price_index_base', '')
+
+
+def rebase(idx: dict, base: str | None = None) -> dict:
+    """{day: raw index} → divided by the value on the base day (or the first day with a value after it;
+    if there is none, the last value before it). Unchanged if no base is set."""
+    base = base_day() if base is None else base
+    vals = sorted((d, v) for d, v in idx.items() if v)
+    if not base or not vals:
+        return idx
+    ref = next((v for d, v in vals if d >= base), vals[-1][1])
+    return {d: (v / ref if v else v) for d, v in idx.items()}
+
+
+def listing_ratio(card: dict, fair: dict | None):
+    """(first day, ratio, model trained_at) of one listing: its first plausible asking price, normalised
+    (rents incl. Nebenkosten/Heizung …, `ml.effective_price`), divided by the raw model prediction.
+    None if it has no prediction or no plausible price."""
+    if not fair or not fair.get('raw') or not card['history']:
         return None
     key = (card['id'], fair.get('model_id'), len(card['history']))
-    pts = _IDX_CACHE.get(key)
-    if pts is None:
-        cm = ml.cost_models_for(fair.get('model_id'))
-        pts, memo = [], {}
+    if key not in _IDX_CACHE:
+        cm, r = ml.cost_models_for(fair.get('model_id')), None
         for h in card['history']:
             p = h['price']
-            if p is not None and p not in memo:
-                v = None
-                if ml.is_plausible(p, fair['features'], fair['per'], fair.get('per_range')):
-                    v = ml.effective_price(p, fair.get('cost'), fair['features'], fair.get('assume'), cm) or p
-                memo[p] = v / fair['raw'] if v else None
-            pts.append((date.fromisoformat(h['t'][:10]), None if p is None else memo[p]))
-        _IDX_CACHE[key] = pts
-    if not any(x[1] is not None for x in pts):
+            if p is not None and ml.is_plausible(p, fair['features'], fair['per'], fair.get('per_range')):
+                v = ml.effective_price(p, fair.get('cost'), fair['features'], fair.get('assume'), cm) or p
+                r = v / fair['raw']
+                break
+        _IDX_CACHE[key] = r
+    r = _IDX_CACHE[key]
+    if not r:
         return None
-    # `end` depends on today / last_seen, so it must NOT be cached together with the points
-    end = date.today() if card.get('active', True) else \
-        min(date.today(), date.fromisoformat((card.get('last_seen') or '')[:10] or date.today().isoformat()))
-    return (pts[0][0], max(end, pts[0][0]), pts, fair.get('trained_at'))
+    return date.fromisoformat(card['history'][0]['t'][:10]), r, fair.get('trained_at')
 
 
-def index_by_day(items: list[dict], fair_map: dict, today: date | None = None):
-    """({day iso: (index | None, n)}, trained dates) for the listings `items`
-    (cards with `id`, `history`, `active`, `last_seen`)."""
+def index_by_day(items: list[dict], fair_map: dict, today: date | None = None, window: int | None = None):
+    """({day iso: (raw index | None, n)}, trained dates) for the listings `items` (cards with `id`,
+    `history` and `stock`: True = part of a tracker's initial stock, never counted as new)."""
     today = today or date.today()
-    series = [x for x in (index_series(it, fair_map.get(it['id'])) for it in items) if x]
-    if not series:
-        return {}, []
-    first = min(s[0] for s in series)
-    cur = [[0] for _ in series]
+    window = window or window_days()
+    rows = []
+    for it in items:
+        x = None if it.get('stock') else listing_ratio(it, fair_map.get(it['id']))
+        if x:
+            rows.append(x)
+    trained = sorted({(t or '')[:10] for _, _, t in rows if t})
+    if not rows:
+        return {}, trained
+    by_day: dict = {}
+    for d, r, _ in rows:
+        by_day.setdefault(d, []).append(math.log(r))
+    first = min(by_day)
     out = {}
-    for d in range((today - first).days + 1):
-        day = first + timedelta(d)
-        logs = []
-        for (start, end, pts, _), c in zip(series, cur):
-            if start <= day <= end:
-                i = c[0]
-                while i + 1 < len(pts) and pts[i + 1][0] <= day:
-                    i += 1
-                c[0] = i
-                r = pts[i][1] if pts[i][0] <= day else None
-                if r:
-                    logs.append(math.log(r))
+    for k in range((today - first).days + 1):
+        day = first + timedelta(k)
+        logs = [x for j in range(window) for x in by_day.get(day - timedelta(j), ())]
         out[day.isoformat()] = (math.exp(sum(logs) / len(logs)) if len(logs) >= MIN_INDEX_N else None, len(logs))
-    trained = sorted({(s[3] or '')[:10] for s in series if s[3]})
     return out, trained
 
 
-def _tracker_items():
-    """[(tracker_id, [cards])] for every tracker; a group also contains its members' listings."""
+INITIAL_POLL = timedelta(hours=12)   # memberships found this soon after a tracker's first find = its initial stock
+
+
+def initial_stock() -> set[int]:
+    """Listings that a tracker found in its first poll (within `INITIAL_POLL` of its earliest membership):
+    they were online before, their real start is unknown."""
+    with db.get_db() as conn:
+        rows = conn.execute('SELECT tracker_id, listing_id, first_seen FROM tracker_listings').fetchall()
+    start: dict = {}
+    for tid, _, fs in rows:
+        t = datetime.fromisoformat(fs)
+        if tid not in start or t < start[tid]:
+            start[tid] = t
+    return {lid for tid, lid, fs in rows if datetime.fromisoformat(fs) < start[tid] + INITIAL_POLL}
+
+
+def tracker_cards():
+    """[(tracker_id, [cards])] for every tracker; a group also contains its members' listings.
+    `stock` marks a listing of some tracker's initial stock (see `initial_stock`)."""
     trackers = db.get_trackers()
     memberships = db.get_tracker_memberships()
     hist = db.get_price_history_map()
-    cards = {l['id']: {'id': l['id'], 'active': bool(l['active']), 'last_seen': l['last_seen'],
+    stock = initial_stock()
+    cards = {l['id']: {'id': l['id'], 'active': bool(l['active']), 'last_seen': l['last_seen'], 'stock': l['id'] in stock,
                        'history': [{'t': h['observed_at'], 'price': h['price']} for h in hist.get(l['id'], [])]}
              for l in db.get_all_listings()}
     res = []
@@ -99,11 +140,12 @@ def recompute(tracker_id: int | None = None, since: str | None = None) -> int:
     """(Re)write the stored index of one tracker or all, for the days from `since` (ISO date; default:
     the whole history). Days before `since` stay as they are. Returns the number of rows written."""
     fair_map = db.get_fair_price_map()
+    window = window_days()
     now, n = datetime.now().isoformat(timespec='seconds'), 0
-    for tid, items in _tracker_items():
+    for tid, items in tracker_cards():
         if tracker_id is not None and tid != tracker_id:
             continue
-        days, _ = index_by_day(items, fair_map)
+        days, _ = index_by_day(items, fair_map, window=window)
         rows = [(tid, d, v, cnt, now) for d, (v, cnt) in days.items() if since is None or d >= since]
         db.save_price_index(tid, rows, since)
         n += len(rows)

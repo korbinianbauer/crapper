@@ -40,6 +40,26 @@
   <div>
     <h2>Angemessener-Preis-Modell</h2>
 
+    <div class="card fs">
+      <h2>Preisindex</h2>
+      <section style="border-top:0;padding-top:0;">
+        <form method="post" action="{{ url_for('settings_price_index') }}" class="row">
+          <input type="hidden" name="_csrf" value="{{ csrf_token() }}">
+          <div class="fld"><label for="pidx-window">Fenster (Tage)</label>
+            <input id="pidx-window" name="window" inputmode="numeric" value="{{ pidx.window }}"></div>
+          <div class="fld"><label for="pidx-base">Basistag (= 100)</label>
+            <input id="pidx-base" name="base" type="date" value="{{ pidx.base }}"></div>
+          <button class="btn btn-primary" type="submit">Speichern</button>
+        </form>
+        <div class="hint">Der Index vergleicht die Angebotspreise <b>neuer</b> Anzeigen mit dem angemessenen Preis des
+          aktiven Modells: Pro Tag zählen alle Anzeigen, die in den letzten <i>Fenster</i> Tagen erstmals aufgetaucht sind
+          (mit ihrem ersten Preis; Standard {{ pidx.default_window }}). Lange inserierte Anzeigen sind im Schnitt überteuert
+          und würden den Index sonst bei jedem Wechsel des Bestands verschieben. Anzeigen, die schon beim ersten Abruf
+          eines Trackers online waren, zählen nie als neu. Der Wert des Basistags wird als 100 angezeigt; ein neues Modell
+          verschiebt die Kurve dadurch nicht. Ein geändertes Fenster berechnet den gespeicherten Index neu.</div>
+      </section>
+    </div>
+
     {% for fs in sets %}
     <div class="card fs" data-fs="{{ fs.id }}">
       <h2>{{ fs.label or fs.url or ('Tracker ' ~ fs.tracker_id if fs.tracker_id else '(kein Tracker)') }}
